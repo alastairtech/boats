@@ -172,7 +172,7 @@ export class UI {
   _town(t) {
     const s = this.sim;
     const reach = ['river', 'coastal', 'ocean'].filter((c) => s.nav.canReach(t, c));
-    const dock = reach.includes('ocean') ? 'Deep-water port' : reach.includes('coastal') ? 'Coastal harbour' : 'River landing';
+    const dock = { deep: 'Deep-water port', shallow: 'Shallow harbour', river: 'River landing' }[t.port];
     let h = `<div class="sub">${TIER[t.tier].label} · population ${t.pop.toLocaleString('en-US')}</div>`;
     h += `<div class="chips"><span class="chip">🌊 ${dock}</span>${t.shipyard ? '<span class="chip gold">⚓ Shipyard</span>' : ''}</div>`;
     h += `<p class="dim small">Reachable by ${reach.map((c) => CLASS_LABEL[c].toLowerCase()).join(', ')} boats.</p>`;
@@ -210,7 +210,7 @@ export class UI {
     const s = this.sim;
     let h = `<div class="sub">Shipyard at ${esc(t.name)} · ${s.yearNum}</div><div class="models">`;
     for (const m of s.available()) {
-      const reach = s.nav.canReach(t, m.cls);
+      const reach = s.nav.canYard(t); // yards build every class, even ones that can't trade here
       const afford = s.money >= m.price;
       h += `<div class="model ${reach && afford ? '' : 'off'}">
         <div class="mh"><b>${m.name}</b><span class="chip">${CLASS_LABEL[m.cls]}</span></div>
@@ -221,7 +221,7 @@ export class UI {
     }
     const soon = Object.values(MODEL).filter((m) => m.year > s.yearNum).sort((a, b) => a.year - b.year)[0];
     if (soon) h += `<p class="dim small">Coming in ${soon.year}: ${soon.name}.</p>`;
-    h += '</div><p class="small dim">River boats can go almost anywhere, including up rivers and channels. Coastal boats need open water. Ocean ships need deep-water ports.</p>';
+    h += `</div><p class="small dim">River boats sail up rivers and channels and call at river landings and shallow harbours, but not deep-water ports. Coastal boats call at shallow and deep-water ports. Ocean ships need deep-water ports.${t.port === 'deep' ? ` River boats built here can't trade at ${esc(t.name)}: they leave straight for their route, and come back only for servicing.` : ''}</p>`;
     return ['Buy a boat', h];
   }
 
@@ -567,7 +567,7 @@ export class UI {
         <li><b>Watch the weather.</b> Fog and storms slow boats at sea, and storms wear them out faster. Rivers are sheltered.</li>
         <li><b>Grow.</b> Upgrade engines, hulls and holds at a shipyard. Newer boat models arrive over the years.</li>
       </ol>
-      <p class="small dim">River boats can travel up rivers and through channels across islands. Coastal and ocean boats are bigger and faster but limited to open water and bigger ports. Use <i>Unload & transfer</i> stops to move cargo between them.</p>
+      <p class="small dim">River boats can travel up rivers and through channels across islands, and call at river landings and shallow harbours, but not deep-water ports. Coastal boats use shallow and deep-water ports; ocean ships only deep-water ports. Every shipyard builds and services all three. Use <i>Unload & transfer</i> stops to move cargo between them.</p>
       <p class="small dim">Controls: drag to pan, pinch or scroll to zoom, two-finger twist or right-drag to rotate. Tap a town or boat to inspect it. The game saves itself every month.</p>`];
   }
 

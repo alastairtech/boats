@@ -25,9 +25,9 @@ The game is a static site: `web/index.html`, `web/src/` and `web/vendor/`. Any w
 - **Any server over SSH:** `deploy/deploy.sh user@host:/var/www/boats` copies the files with rsync into an existing web root (nginx, Apache, Caddy…). `deploy/nginx.conf` is a suitable nginx server block (set `root` to that folder).
 
 ## The game
-- **World:** 1 voxel tile = 25 m. Islands range from about 1 km rocks to large landmasses with mountains, rivers and channels that cut across islands.
+- **World:** 1 voxel tile = 25 m. Islands range from about 1 km rocks to large landmasses with mountains, rivers and channels that cut across islands, plus a Hawaii-style chain of volcanic islands: a big young volcano with a summit crater, lava flows and black-sand beaches, down to small old islands cut by deep valleys and ringed with sea cliffs. Coasts alternate between cliffs and wide beaches. Inland there's jungle with palms and tree ferns, dry golden grassland, forests and farm country with farmsteads and fields of wheat, sugar cane, pineapples, vegetables, orchards and lavender. About a dozen beach resorts have hotels, pools and tiki bars, and holidaymakers sunbathing, swimming, building sandcastles and playing volleyball. Each island's rivers and channels join into one network that river boats can sail end to end. Roads link the towns on each island, with timber bridges over rivers and stone bridges to islands no more than 250 m away.
 - **Towns:** about 100 of them: villages, towns, large towns and port cities. They produce passengers, mail, goods, food, timber and grain. Factories in large towns and cities turn timber and grain into goods. Towns grow when they're well supplied.
-- **Boats:** three classes. River boats go nearly anywhere. Coastal boats need open water. Ocean ships need deep-water ports. Nine models unlock from 1950 to 1988. Boats are bought at shipyards (⚓), have running costs, wear out, break down and need servicing.
+- **Boats:** three classes. Every town's dock is a river landing, a shallow harbour or a deep-water port; coastal towns are always harbours or deep-water ports. River boats sail up rivers and channels and call at river landings and shallow harbours, but not deep-water ports. Coastal boats call at shallow and deep-water ports. Ocean ships need deep-water ports. Every shipyard builds and services all three classes. Nine models unlock from 1950 to 1988. Boats are bought at shipyards (⚓), have running costs, wear out, break down and need servicing.
 - **Captains:** every boat needs a captain before it will sail. About 25 parody captains of famous fictional skippers drift through the job market, each with a wage, speed, care and haggling stats, sometimes a weather quirk, and a great deal to say for themselves. Chatter can be muted in the menu.
 - **Quests:** about once a week of game time, a town posts an odd job (60 kinds: passengers, cargo, emergencies and pure nonsense) with a big reward and a time limit. Send a suitable boat from the Quests panel; it detours to collect and deliver, then returns to its route. Missing a deadline costs a small penalty. Towns with a quest show 📜 on the map.
 - **Routes panel:** boats with the same stops are grouped into routes, with distance sailed against distance paid, round-trip time, load factor, cargo delivered, and income, costs and profit for this year and last.
@@ -47,6 +47,9 @@ The game is a static site: `web/index.html`, `web/src/` and `web/vendor/`. Any w
 
 ### Code map (`web/src/`)
 - `archipelago.js`: world generation (coarse height field, islands, rivers/channels, navigation grid, towns, jetties) and on-demand fine terrain queries
+- `landscape.js`: sea cliffs and beaches, biomes, farm country and beach-resort placement
+- `scenery.js`: voxel models for tropical plants, farms and resorts
+- `roads.js`: roads between towns and bridges (over rivers, and between islands up to 250 m apart)
 - `nav.js`: A* pathfinding for each boat class, with line-of-sight smoothing at sea and a route cache
 - `sim.js`: the company simulation (calendar, cargo, ratings, boats and orders, breakdowns, servicing, upgrades, finances, save/load)
 - `chunks.js`: streamed 32×32 voxel chunks with scenery, town buildings and ambient wildlife

@@ -322,7 +322,6 @@ export class Sim {
     const m = MODEL[modelId];
     if (!town.shipyard) return 'Boats can only be bought at a shipyard.';
     if (this.money < m.price) return `You need ${money(m.price)}.`;
-    if (!this.nav.canReach(town, m.cls)) return `A ${m.name} can't reach ${town.name}'s docks.`;
     this.money -= m.price;
     this.month.boats += m.price;
     const used = new Set(this.boats.map((b) => b.name));
@@ -403,7 +402,7 @@ export class Sim {
     const cls = MODEL[b.model].cls;
     let best = null, bd = Infinity;
     for (const t of this.a.towns) {
-      if (!t.shipyard || !this.nav.canReach(t, cls)) continue;
+      if (!this.nav.canYard(t)) continue;
       const d = Math.hypot(t.x - b.x, t.z - b.z);
       if (d < bd && this.nav.route(b.x, b.z, t, cls)) { bd = d; best = t; }
     }
@@ -440,7 +439,7 @@ export class Sim {
     const target = q ? this.a.towns[q.phase === 'pickup' ? q.from : q.to] : b.detour != null ? this.a.towns[b.detour] : this.a.towns[b.orders[b.cur].town];
     b.at = null;
     b.state = 'sail';
-    if (!this.nav.canReach(target, m.cls)) { b.state = 'lost'; this.emit('bad', `${b.name} can't reach ${target.name}.`, b); return; }
+    if (target.id !== b.detour && !this.nav.canReach(target, m.cls)) { b.state = 'lost'; this.emit('bad', `${b.name} can't reach ${target.name}.`, b); return; }
     this._plan(b, target);
   }
 
@@ -787,7 +786,7 @@ export class Sim {
 
   serialize() {
     return {
-      v: 1, seed: this.a.seed, day: this.day, money: this.money, loan: this.loan, nextBoatId: this.nextBoatId,
+      v: 1, seed: this.a.seed, gen: this.a.gen, day: this.day, money: this.money, loan: this.loan, nextBoatId: this.nextBoatId,
       months: this.months, weather: this.weather.serialize(), crew: this.crew, pool: this.pool, quests: this.quests, questLog: this.questLog, nextQuestId: this.nextQuestId,
       boats: this.boats.map((b) => ({ ...b, path: null })),
       towns: this.a.towns.map((t) => ({ pop: t.pop, waiting: t.waiting, transfer: t.transfer, rating: t.rating, served: t.served,
@@ -817,9 +816,31 @@ export class Sim {
       for (const b of this.boats) { const c = free.pop(); if (c) this.crew.push({ id: c.id, boat: b.id, since: this.day }); }
       this._refreshPool(5);
     }
+    this._dropBadStops();
     for (const b of this.boats) {
       if (b.state === 'sail') { const tgt = this.a.towns[b.target]; if (tgt) this._plan(b, tgt); else this._depart(b, false); }
       if (b.state === 'lost') this._depart(b, false);
+    }
+  }
+
+  // Saves from before port types may have boats calling where their class no longer may (river
+  // boats at deep-water ports, or at coastal towns that used to have a river landing).
+  _dropBadStops() {
+    this.restoreNotes = [];
+    for (const b of this.boats) {
+      const cls = MODEL[b.model].cls;
+      const bad = b.orders.filter((o) => !this.nav.canReach(this.a.towns[o.town], cls));
+      if (!bad.length) continue;
+      const curTown = b.orders[b.cur]?.town;
+      b.orders = b.orders.filter((o) => this.nav.canReach(this.a.towns[o.town], cls));
+      const i = b.orders.findIndex((o) => o.town === curTown);
+      b.cur = i >= 0 ? i : 0;
+      // Sailing to a stop that's gone: head for the next valid one instead (restore re-plans).
+      if (b.state === 'sail' && b.detour == null && b.quest == null && bad.some((o) => o.town === b.target)) b.target = null;
+      if (b.state === 'sail' && b.detour == null && b.quest == null && !b.orders.length) b.state = 'idle';
+      const names = [...new Set(bad.map((o) => this.a.towns[o.town].name))].join(', ');
+      // The UI isn't listening yet while a save loads, so main.js shows these after "Welcome back".
+      this.restoreNotes.push({ kind: 'bad', ref: b, text: `${b.name} can no longer call at ${names}: ${cls} boats can't use that kind of port. Those stops were removed from its route.` });
     }
   }
 

@@ -1,5 +1,5 @@
 // Boat pathfinding on the coarse navigation grid, with line-of-sight smoothing at sea and caching.
-import { N, CELL, NAV, CLASS_MIN, Heap } from './archipelago.js';
+import { N, CELL, NAV, CLASS_MIN, PORT_CLASSES, Heap } from './archipelago.js';
 
 const D8 = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
 
@@ -36,7 +36,12 @@ export class Navigator {
     return -1;
   }
 
-  canReach(town, cls) { return this.a.nav[town.dockCell] >= CLASS_MIN[cls]; }
+  // Whether a boat class may call at a town (load, unload, quests). River boats use river landings
+  // and shallow harbours; coastal boats shallow and deep ports; ocean ships deep ports only.
+  canReach(town, cls) { return PORT_CLASSES[town.port].includes(cls); }
+
+  // Shipyards build and service every class, even ones that can't call there for cargo.
+  canYard(town) { return !!town.shipyard; }
 
   // Cell sequence from a to b (inclusive) or null.
   cells(a, b, cls) {

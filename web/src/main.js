@@ -15,7 +15,7 @@ function boot() {
   const seed = save ? save.seed : Number(params.get('new')) || Number(params.get('seed')) || (Math.random() * 2 ** 31) | 0;
 
   const arch = new Archipelago();
-  arch.generate(seed);
+  arch.generate(seed, save ? save.gen || 1 : undefined); // saves from before gen 2 keep their map
   const nav = new Navigator(arch);
   const sim = new Sim(arch, nav);
   if (save) sim.restore(save); else sim.newGame();
@@ -39,7 +39,10 @@ function boot() {
   if (!save) {
     ui.news(`Welcome! Your company starts at ${home.name}. Tap its shipyard ⚓ to buy your first boat, then hire a captain from 🧑‍✈️ Captains.`, 'good', home);
     ui.open('help');
-  } else ui.news(`Welcome back! It's ${dateString(sim.day)}.`, 'info');
+  } else {
+    ui.news(`Welcome back! It's ${dateString(sim.day)}.`, 'info');
+    for (const n of sim.restoreNotes || []) ui.news(n.text, n.kind, n.ref);
+  }
 
   // ------------------------------------------------------------- input
   const rig = view.rig;

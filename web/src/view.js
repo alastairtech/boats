@@ -1,6 +1,8 @@
 // 3D view: overview map, streamed voxel chunks, water, the fleet, town labels, camera and picking.
 import * as THREE from 'three';
 import { WORLD, WATER_Y, N } from './archipelago.js';
+import { ROAD_W } from './roads.js';
+import { beachWidth, blackSand, isLava, moisture, farmland } from './landscape.js';
 import { Water } from './water.js';
 import { FarChunks } from './lod.js';
 import { Sky } from './sky.js';
@@ -14,6 +16,53 @@ const SKY = 0xa9d9f2;
 const SHIP_DIM = { wren: [1.3, 0.25], mallard: [1.8, 0.35], puffin: [2.4, 0.45], gannet: [3, 0.45], kingfisher: [2, 0.25],
   heron: [2.4, 0.35], albatross: [5.2, 0.65], swift: [2.6, 0.35], osprey: [6.6, 0.75] };
 const TIER_DIST = { city: 1e9, large: 1900, medium: 750, small: 320 };
+// Every town is labelled once the camera is at least halfway in (half the furthest zoom distance).
+const ALL_LABELS = 0.5;
+
+// Round each corner of a polyline into a smooth arc: a quadratic Bézier between points set back
+// from the corner by at most `R` (and at most 40% of either neighbouring segment), so the curve
+// stays close to the original path and doesn't swing out over land. `closed` rounds the joins too.
+function roundCorners(pts, R, closed) {
+  const n = pts.length;
+  if (n < 3) return pts.slice();
+  const out = [];
+  const corner = (p, c, q) => {
+    const l1 = Math.hypot(c[0] - p[0], c[1] - p[1]), l2 = Math.hypot(q[0] - c[0], q[1] - c[1]);
+    const r = Math.min(R, l1 * 0.4, l2 * 0.4);
+    if (r < 1e-3) { out.push(c); return; }
+    const a = [c[0] + (p[0] - c[0]) / l1 * r, c[1] + (p[1] - c[1]) / l1 * r];
+    const b = [c[0] + (q[0] - c[0]) / l2 * r, c[1] + (q[1] - c[1]) / l2 * r];
+    const steps = 10;
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps, u = 1 - t;
+      out.push([u * u * a[0] + 2 * u * t * c[0] + t * t * b[0], u * u * a[1] + 2 * u * t * c[1] + t * t * b[1]]);
+    }
+  };
+  if (!closed) out.push(pts[0]);
+  for (let i = closed ? 0 : 1; i < (closed ? n : n - 1); i++) corner(pts[(i - 1 + n) % n], pts[i], pts[(i + 1) % n]);
+  if (closed) out.push(out[0]);
+  else out.push(pts[n - 1]);
+  return out;
+}
+
+// A flat ribbon along a polyline, `w` wide, as triangle positions at height y.
+function ribbon(pts, w, y) {
+  const pos = [];
+  const side = (i) => {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+    const dx = b[0] - a[0], dz = b[1] - a[1], l = Math.hypot(dx, dz) || 1;
+    return [-dz / l * w / 2, dx / l * w / 2];
+  };
+  let prev = side(0);
+  for (let i = 0; i < pts.length - 1; i++) {
+    const next = side(i + 1);
+    const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+    pos.push(ax + prev[0], y, az + prev[1], ax - prev[0], y, az - prev[1], bx + next[0], y, bz + next[1]);
+    pos.push(ax - prev[0], y, az - prev[1], bx - next[0], y, bz - next[1], bx + next[0], y, bz + next[1]);
+    prev = next;
+  }
+  return pos;
+}
 
 export class View {
   constructor(canvas, arch, sim) {
@@ -50,6 +99,7 @@ export class View {
     this.fx = new Effects(scene);
     this.boats = new Map();
     this._buildPiers();
+    this._buildBridges();
     this._buildLabels();
     this._buildSelection();
     this.sky = new Sky(this);
@@ -72,10 +122,14 @@ export class View {
         const t = Math.min(1, -h / 4);
         return [0xc9 * (1 - t) + 0x2a * t, 0xb9 * (1 - t) + 0x56 * t, 0x8a * (1 - t) + 0x6c * t];
       }
-      if (h < 0.5) return [0xe9, 0xd7, 0xa0];
-      if (h > 6) return [0xf0, 0xf2, 0xf4];
-      if (h > 4.5) return [0x9a, 0x96, 0x8c];
-      if (a.nForest.get2(x, z) > 0.08) return [0x4f, 0x8a, 0x3a];
+      if (h < 0.5 + beachWidth(a, x, z) * 0.6) return blackSand(a, x, z) ? [0x4a, 0x46, 0x48] : [0xe9, 0xd7, 0xa0];
+      if (h > a.snowline) return [0xf0, 0xf2, 0xf4];
+      if (isLava(a, x, z, h)) return [0x34, 0x30, 0x30];
+      if (h > a.rockline) return [0x9a, 0x96, 0x8c];
+      const m = moisture(a, x, z);
+      if (a.nForest.get2(x, z) > 0.08) return m > 0.12 ? [0x37, 0x80, 0x3a] : [0x4f, 0x8a, 0x3a];
+      if (m > -0.25 && farmland(a, x, z, h)) return [0xc8, 0xc0, 0x5c];
+      if (m < -0.3) return [0xc4, 0xae, 0x66];
       const t = Math.min(1, h / 5);
       return [0x7c + (0x9a - 0x7c) * t, 0xc0 + (0xae - 0xc0) * t, 0x4f + (0x5a - 0x4f) * t];
     };
@@ -95,6 +149,22 @@ export class View {
       ctx.beginPath();
       r.pts.forEach(([x, z], i) => (i ? ctx.lineTo(x / u, z / u) : ctx.moveTo(x / u, z / u)));
       ctx.stroke();
+    }
+    ctx.strokeStyle = '#f1e6c8';
+    ctx.lineWidth = 1.4;
+    for (const r of a.roads) {
+      ctx.beginPath();
+      r.forEach(([x, z], i) => (i ? ctx.lineTo(x / u, z / u) : ctx.moveTo(x / u, z / u)));
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#6b4a2c';
+    ctx.lineWidth = 2;
+    for (const b of a.bridges) {
+      ctx.beginPath(); ctx.moveTo(b.ax / u, b.az / u); ctx.lineTo(b.bx / u, b.bz / u); ctx.stroke();
+    }
+    for (const r of a.resorts) { // resorts: a white hotel block with a turquoise pool
+      ctx.fillStyle = '#f7f3ea'; ctx.fillRect(r.x / u - 2, r.z / u - 2, 4, 4);
+      ctx.fillStyle = '#3fb8d8'; ctx.fillRect(r.x / u - 1, r.z / u - 1, 2, 2);
     }
     for (const t of a.towns) {
       ctx.fillStyle = '#c8bfae';
@@ -178,6 +248,62 @@ export class View {
     mk(posts, 0x5a3c22);
   }
 
+  // Bridges where roads cross water: timber for short river crossings, stone for longer spans
+  // between islands. Each deck rises in a gentle arch from the banks, on piers down into the water.
+  _buildBridges() {
+    const a = this.a;
+    const parts = { woodDeck: [], stoneDeck: [], woodPost: [], stonePier: [], rail: [] };
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), UP = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3(), sc = new THREE.Vector3();
+    const put = (arr, x, y, z, sx, sy, sz) => { m.compose(v.set(x, y, z), q, sc.set(sx, sy, sz)); arr.push(m.clone()); };
+    const W = ROAD_W * 2;
+    for (const b of a.bridges) {
+      const dx = b.bx - b.ax, dz = b.bz - b.az, len = Math.hypot(dx, dz) || 1;
+      const ux = dx / len, uz = dz / len;
+      q.setFromAxisAngle(UP, Math.atan2(-uz, ux));
+      const stone = len > 4;
+      // run a little onto each bank
+      const L = len + 1.2, sx = b.ax - ux * 0.6, sz = b.az - uz * 0.6;
+      const bank = (x, z) => Math.max(0.15, Math.min(1.5, a.rawHeight(x, z)));
+      const y0 = bank(sx, sz), y1 = bank(sx + ux * L, sz + uz * L);
+      const rise = Math.min(1.4, 0.35 + len * 0.09);
+      const n = Math.max(2, Math.ceil(L / 0.5)), seg = L / n;
+      for (let i = 0; i < n; i++) {
+        const t = (i + 0.5) / n;
+        const y = y0 + (y1 - y0) * t + rise * Math.sin(Math.PI * t);
+        const x = sx + ux * L * t, z = sz + uz * L * t;
+        put(stone ? parts.stoneDeck : parts.woodDeck, x, y - 0.08, z, seg + 0.02, 0.16, W);
+        for (const side of [-1, 1]) {
+          put(parts.rail, x - uz * side * (W / 2 - 0.05), y + 0.12, z + ux * side * (W / 2 - 0.05), seg + 0.02, 0.1, 0.08);
+        }
+      }
+      // supports: wooden posts every 1.5 units, or stone piers every 3
+      const gap = stone ? 3 : 1.5;
+      for (let d = gap / 2 + 0.6; d < L - 0.6; d += gap) {
+        const t = d / L, y = y0 + (y1 - y0) * t + rise * Math.sin(Math.PI * t);
+        const x = sx + ux * d, z = sz + uz * d;
+        if (!a.isWaterAt(x, z)) continue;
+        const bot = -1.6, h = y - 0.16 - bot;
+        if (stone) put(parts.stonePier, x, bot + h / 2, z, 0.5, h, W * 0.9);
+        else for (const side of [-1, 1]) put(parts.woodPost, x - uz * side * (W / 2 - 0.1), bot + h / 2, z + ux * side * (W / 2 - 0.1), 0.12, h, 0.12);
+      }
+    }
+    const box = new THREE.BoxGeometry(1, 1, 1);
+    const mk = (arr, color) => {
+      if (!arr.length) return;
+      const im = new THREE.InstancedMesh(box, new THREE.MeshLambertMaterial({ color }), arr.length);
+      arr.forEach((mm, i) => im.setMatrixAt(i, mm));
+      im.castShadow = im.receiveShadow = true;
+      im.computeBoundingSphere();
+      this.scene.add(im);
+    };
+    mk(parts.woodDeck, 0xa8794a);
+    mk(parts.woodPost, 0x5a3c22);
+    mk(parts.stoneDeck, 0xb8b0a0);
+    mk(parts.stonePier, 0x9a9284);
+    mk(parts.rail, 0x6e6658);
+  }
+
   _buildLabels() {
     this.labelLayer = document.getElementById('labels');
     this.labelLayer.innerHTML = '';
@@ -185,6 +311,14 @@ export class View {
       const el = document.createElement('div');
       el.className = `tl ${t.tier}`;
       el.innerHTML = `<span class="nm">${t.name}</span>${t.shipyard ? '<span class="yd" title="Shipyard">⚓</span>' : ''}<span class="qm" title="Quest available">📜</span>`;
+      this.labelLayer.appendChild(el);
+      return el;
+    });
+    this.resortLabels = this.a.resorts.map((r) => {
+      const el = document.createElement('div');
+      el.className = 'tl resort';
+      el.innerHTML = `<span class="nm">🏖️ ${r.name}</span>`;
+      el.style.display = 'none';
       this.labelLayer.appendChild(el);
       return el;
     });
@@ -319,19 +453,28 @@ export class View {
     const b = sel.obj;
     if (!b.orders.length) return;
     const cls = MODEL[b.model].cls;
-    const pts = [];
+    // The whole loop as one polyline (each leg ends where the next begins), with every corner
+    // rounded, drawn as a ribbon whose width follows the zoom (see _routeWidth).
+    const loop = [];
     const towns = b.orders.map((o) => this.a.towns[o.town]);
     for (let i = 0; i < towns.length && towns.length > 1; i++) {
       const A = towns[i], B = towns[(i + 1) % towns.length];
       const r = this.sim.nav.route(A.berthX, A.berthZ, B, cls);
       if (!r) continue;
-      for (let k = 0; k < r.length - 1; k++) pts.push(r[k][0], 0.4, r[k][1], r[k + 1][0], 0.4, r[k + 1][1]);
+      for (const p of r) {
+        const last = loop[loop.length - 1];
+        if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.05) loop.push(p);
+      }
     }
-    if (pts.length) {
+    if (loop.length > 1) {
+      const closed = Math.hypot(loop[0][0] - loop[loop.length - 1][0], loop[0][1] - loop[loop.length - 1][1]) < 0.5;
+      if (closed) loop.pop();
+      this.routePts = roundCorners(loop, 6, closed);
       const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-      this.routeLine = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xf2c14e, depthTest: false, transparent: true, opacity: 0.9 }));
+      this.routeLine = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0xf2c14e, depthTest: false, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
       this.routeLine.renderOrder = 6;
+      this.routeW = 0;
+      this._routeWidth();
       this.scene.add(this.routeLine);
     }
     towns.forEach((t, i) => {
@@ -344,6 +487,17 @@ export class View {
       this.labelLayer.appendChild(el);
       this.stopLabels.push(el);
     });
+  }
+
+  // Rebuild the route ribbon when the zoom has changed enough: about 3 px wide on screen.
+  _routeWidth() {
+    if (!this.routeLine) return;
+    const w = Math.max(0.25, this.rig.dist * 0.0045);
+    if (this.routeW && Math.abs(Math.log(w / this.routeW)) < 0.15) return;
+    this.routeW = w;
+    const g = this.routeLine.geometry;
+    g.setAttribute('position', new THREE.Float32BufferAttribute(ribbon(this.routePts, w, 0.4), 3));
+    g.computeBoundingSphere();
   }
 
   float(text, x, y, z, cls = '') {
@@ -432,6 +586,7 @@ export class View {
     this._updateBoats(dt, scale);
     this._selection(scale);
     this._labels(dist);
+    this._routeWidth();
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -497,7 +652,7 @@ export class View {
       const el = this.townLabels[i];
       const hasQuest = questFrom.has(t.id);
       if (el._q !== hasQuest) { el._q = hasQuest; el.classList.toggle('quest', hasQuest); }
-      const show = dist < TIER_DIST[t.tier] || hasQuest || (this.selection && this.selection.obj === t);
+      const show = dist < TIER_DIST[t.tier] || dist <= this.rig.maxD * ALL_LABELS || hasQuest || (this.selection && this.selection.obj === t);
       const p = this._project(t.x, t.baseH + 1.5 + t.radius * 0.2, t.z, v);
       const vis = show && p.ok && p.x > -100 && p.x < w + 100 && p.y > -40 && p.y < h + 40;
       if (vis) {
@@ -505,6 +660,15 @@ export class View {
         if (el.style.display !== '') el.style.display = '';
       } else if (el.style.display !== 'none') el.style.display = 'none';
       el.classList.toggle('sel', !!(this.selection && this.selection.obj === t));
+    });
+    this.a.resorts.forEach((r, i) => {
+      const el = this.resortLabels[i];
+      const p = this._project(r.x, r.baseH + 3, r.z, v);
+      const vis = dist < 600 && p.ok && p.x > -100 && p.x < w + 100 && p.y > -40 && p.y < h + 40;
+      if (vis) {
+        el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -100%)`;
+        if (el.style.display !== '') el.style.display = '';
+      } else if (el.style.display !== 'none') el.style.display = 'none';
     });
     for (const el of this.stopLabels) {
       const p = this._project(el._pos[0], el._pos[1], el._pos[2], v);

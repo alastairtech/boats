@@ -4,9 +4,13 @@ import { QuadBuilder } from './voxel.js';
 import { hash2 } from './rng.js';
 import { WORLD, WATER_Y } from './archipelago.js';
 import * as M from './models.js';
+import { sceneryGeometry, UMBRELLAS, TOWELS } from './scenery.js';
+import { resortAt, beachWidth, isLava, blackSand, moisture, farmland, cropAt, RESORT_R } from './landscape.js';
 
 export const CHUNK = 32;
-export const K = { DEEP: 0, WATER: 1, SHALLOW: 2, SAND: 3, GRASS: 4, FOREST: 5, FIELD: 6, TOWN: 7, ROAD: 8, ROCK: 9, SNOW: 10 };
+export const K = { DEEP: 0, WATER: 1, SHALLOW: 2, SAND: 3, GRASS: 4, FOREST: 5, FIELD: 6, TOWN: 7, ROAD: 8, ROCK: 9, SNOW: 10,
+  LAVA: 11, BLACKSAND: 12, DRY: 13, JUNGLE: 14, RESORT: 15 };
+const SWIMWEAR = [0xe85050, 0x2f6fd9, 0xf2c14e, 0x2fb0b0, 0xe87fb0, 0x202020, 0xf28c3c];
 export const WALLS = [0xf2e6c9, 0xf7f3ea, 0xf2c9c0, 0xc9dcef, 0xf4e19c, 0xd8e8c4, 0xe8d0b0, 0xffffff];
 export const ROOFS = [0xb5533c, 0x4f6380, 0xc9a050, 0x5f7f4a, 0x8b3a3a, 0x6a4f7a, 0xa86a3a];
 const SHIRTS = [0xd94f4f, 0x4f7fd9, 0xf2c14e, 0x5fae5f, 0xa05fd9, 0xf28c3c, 0xffffff, 0x2e4a6b, 0xe87fb0];
@@ -21,7 +25,23 @@ export function mix(a, b, t) {
   return (Math.round(ar + (br - ar) * t) << 16) | (Math.round(ag + (bg - ag) * t) << 8) | Math.round(ab + (bb - ab) * t);
 }
 
-// Classify one tile. Returns [height, kind, town|null].
+// Field patches (about 9 tiles across, rows offset) and the farmstead yard some of them have.
+function patchLocal(x, z) {
+  const sx = x + Math.floor(z / 9) * 4;
+  return { lx: ((sx % 9) + 9) % 9, lz: ((z % 9) + 9) % 9, px: Math.floor(sx / 9), pz: Math.floor(z / 9) };
+}
+function farmYard(x, z) {
+  const p = patchLocal(x, z);
+  return hash2(p.px * 31 + 5, p.pz * 17 + 11) < 0.3 && p.lx >= 3 && p.lx <= 6 && p.lz >= 3 && p.lz <= 6 ? p : null;
+}
+
+// Position in a resort's own frame: u toward the sea, v along the beach.
+export function resortUV(r, x, z) {
+  const dx = x - r.x, dz = z - r.z;
+  return { u: dx * r.ux + dz * r.uz, v: -dx * r.uz + dz * r.ux };
+}
+
+// Classify one tile. Returns [height, kind, town|resort|null].
 export function tileInfo(a, x, z) {
   const cx = x + 0.5, cz = z + 0.5;
   if (cx < 0 || cz < 0 || cx > WORLD || cz > WORLD) return [-3, K.DEEP, null];
@@ -34,19 +54,40 @@ export function tileInfo(a, x, z) {
   if (town && raw < town.baseH + 2.5) {
     const dx = Math.round(cx - town.x), dz = Math.round(cz - town.z);
     const sp = town.tier === 'small' ? 4 : 5;
-    const road = (dx % sp === 0 || dz % sp === 0) && Math.hypot(dx, dz) < town.radius - 1;
+    const road = ((dx % sp === 0 || dz % sp === 0) && Math.hypot(dx, dz) < town.radius - 1) || a.roadEdge(cx, cz) < 0;
     return [town.baseH, road ? K.ROAD : K.TOWN, town];
   }
   const h = Math.max(0, Math.floor(raw * 2) / 2);
-  if (raw < 0.55) return [h, K.SAND, null];
-  if (h >= 6) return [h, K.SNOW, null];
-  if (h >= 4.5) return [h, K.ROCK, null];
+  if (a.roadEdge(cx, cz) < 0) return [h, K.ROAD, null];
+  const resort = resortAt(a, cx, cz);
+  const sandTop = 0.55 + beachWidth(a, cx, cz);
+  if (resort && raw >= sandTop && raw < resort.baseH + 2) return [resort.baseH, K.RESORT, resort];
+  if (raw < sandTop) return [h, blackSand(a, cx, cz) ? K.BLACKSAND : K.SAND, resort];
+  if (h >= a.snowline) return [h, K.SNOW, null];
+  if (isLava(a, cx, cz, h)) return [h, K.LAVA, null];
+  if (h >= a.rockline) return [h, K.ROCK, null];
+  const m = moisture(a, cx, cz);
+  if (h >= a.rockline - 2.5 && a.gen >= 2) return [h, m > 0.2 ? K.JUNGLE : K.DRY, null]; // high volcano flanks: scrub, cloud forest
   const f = a.nForest.get2(cx, cz);
-  if (f > 0.08) return [h, K.FOREST, null];
-  // farmland ring around towns
+  if (f > 0.08) return [h, m > 0.12 ? K.JUNGLE : K.FOREST, null];
+  // farmland ring around towns, and farm country in the lowlands
   const near = a.townAt(cx, cz) || nearTown(a, cx, cz);
-  if (near && h <= near.baseH + 1.5) return [h, K.FIELD, null];
+  if ((near && h <= near.baseH + 1.5) || (m > -0.25 && farmland(a, cx, cz, h))) return [h, K.FIELD, null];
+  if (m < -0.3) return [h, K.DRY, null];
   return [h, K.GRASS, null];
+}
+
+function fieldColor(x, z, jj) {
+  if (farmYard(x, z)) return mix(0xb09a78, 0xa8916e, jj);
+  switch (cropAt(x, z)) {
+    case 'wheat': return z & 1 ? mix(0xe0c060, 0xd8b656, jj) : mix(0xd0ac4c, 0xc8a446, jj);
+    case 'cane': return mix(0x6fae3c, 0x66a436, jj);
+    case 'pineapple': return x & 1 ? mix(0x9a8a5a, 0x928254, jj) : mix(0x6f9a4a, 0x679244, jj);
+    case 'veg': return x & 1 ? mix(0x5fae4a, 0x58a644, jj) : mix(0x8a6a48, 0x826242, jj);
+    case 'orchard': return mix(0x8cc05a, 0x84b854, jj);
+    case 'lavender': return x & 1 ? mix(0x9a7ad0, 0x9272c8, jj) : mix(0x7f9a5a, 0x789254, jj);
+  }
+  return 0xff00ff;
 }
 
 function nearTown(a, x, z) {
@@ -67,7 +108,12 @@ export function tileColor(kind, h, x, z) {
     case K.SAND: return mix(0xe9d7a0, 0xdfcb92, jj);
     case K.GRASS: return mix(mix(0x7cc04f, 0x6fb347, jj), 0x9aae5a, Math.min(1, h / 5));
     case K.FOREST: return mix(0x5c9a42, 0x548f3c, jj);
-    case K.FIELD: return (Math.floor(z / 2) + Math.floor(x / 6)) & 1 ? mix(0xe0c060, 0xd8b656, jj) : mix(0xa8c35a, 0x9cb850, jj);
+    case K.FIELD: return fieldColor(x, z, jj);
+    case K.LAVA: return j < 0.02 ? 0x9a3a1e : mix(0x2e2a2a, 0x3a3434, jj);
+    case K.BLACKSAND: return mix(0x4a4648, 0x55504f, jj);
+    case K.DRY: return mix(mix(0xc9b46a, 0xbfa95e, jj), 0xa89a5a, Math.min(1, h / 6));
+    case K.JUNGLE: return mix(0x3f8a3a, 0x37803a, jj);
+    case K.RESORT: return ((x >> 1) + (z >> 1)) % 4 === 0 ? mix(0xe9e2d0, 0xe0d8c4, jj) : mix(0x86cc5e, 0x7cc257, jj);
     case K.TOWN: return mix(0xc8bfae, 0xbdb4a2, jj);
     case K.ROAD: return mix(0x8a8478, 0x827c70, jj);
     case K.ROCK: return mix(0x9a968c, 0x8a867c, jj);
@@ -78,8 +124,13 @@ export function tileColor(kind, h, x, z) {
 
 export function sideColor(kind, top, level) {
   const DIRT = 0x9a7650, STONE = 0xa8a090;
+  // Tall faces (sea cliffs, canyon walls) show layered rock below the soil.
+  const CLIFF = level % 3 === 0 ? 0x6e6660 : level % 3 === 1 ? 0x7a716a : 0x645c56;
   switch (kind) {
-    case K.GRASS: case K.FOREST: case K.FIELD: return level === 0 ? mix(top, 0, 0.08) : level & 1 ? DIRT : mix(DIRT, 0, 0.08);
+    case K.RESORT: return level & 1 ? 0xd8d0bc : 0xc8c0ac; // the resort terrace's sea wall
+    case K.GRASS: case K.FOREST: case K.FIELD: case K.JUNGLE: case K.DRY:
+      return level === 0 ? mix(top, 0, 0.08) : level < 3 ? (level & 1 ? DIRT : mix(DIRT, 0, 0.08)) : CLIFF;
+    case K.LAVA: case K.BLACKSAND: return level & 1 ? 0x2a2626 : 0x343030;
     case K.TOWN: case K.ROAD: return level & 1 ? STONE : mix(STONE, 0, 0.08);
     case K.ROCK: case K.SNOW: return level === 0 ? mix(top, 0, 0.06) : level & 1 ? 0x8a867c : 0x7e7a70;
     default: return mix(top, 0, 0.08);
@@ -170,15 +221,47 @@ export class ChunkManager {
           else if (r < 0.1) add(M.propGeometry({ k: 'flowers', c: [0xf2f2f2, 0xf2c14e, 0xe87fb0, 0xa07fe0, 0xe85050][Math.floor(r2 * 5)] }), px, h, pz, rot);
           else if (r < 0.11) add(M.propGeometry({ k: 'rock' }), px, h, pz, rot);
           break;
-        case K.SAND:
+        case K.SAND: case K.BLACKSAND:
+          if (Tw[k]) { this._beach(Tw[k], x, z, h, r, r2, add, chunk); break; }
           if (r < 0.02) add(M.propGeometry({ k: 'rock' }), px, h, pz, rot);
           else if (r < 0.03) add(M.propGeometry({ k: 'log' }), px, h, pz, rot);
+          else if (r < 0.05 && kind === K.SAND) add(sceneryGeometry({ k: 'palm', lean: r2 < 0.5 ? 1 : 0 }), px, h, pz, rot * 3);
+          break;
+        case K.JUNGLE:
+          if (r < 0.14) add(sceneryGeometry({ k: 'palm', lean: r2 < 0.3 ? 1 : 0 }), px, h, pz, r2 * 6.28, 0.9 + r2 * 0.4);
+          else if (r < 0.34) add(sceneryGeometry({ k: 'broadleaf', c: mix(0x3f9a3a, 0x2f7a3a, Math.floor(r2 * 3) / 2) }), px, h, pz, rot, 0.8 + r2 * 0.5);
+          else if (r < 0.42) add(sceneryGeometry({ k: 'treefern' }), px, h, pz, rot);
+          else if (r < 0.6) add(sceneryGeometry({ k: 'fern' }), px, h, pz, rot);
+          else if (r < 0.62) add(M.propGeometry({ k: 'flowers', c: [0xe85050, 0xf28c3c, 0xe87fb0][Math.floor(r2 * 3)] }), px, h, pz, rot);
+          break;
+        case K.DRY:
+          if (r < 0.025) add(sceneryGeometry({ k: 'kiawe' }), px, h, pz, rot, 0.9 + r2 * 0.4);
+          else if (r < 0.08) add(sceneryGeometry({ k: 'scrub' }), px, h, pz, rot);
+          else if (r < 0.09) add(M.propGeometry({ k: 'rock' }), px, h, pz, rot);
+          break;
+        case K.LAVA:
+          if (r < 0.03) add(sceneryGeometry({ k: 'lavarock' }), px, h, pz, rot, 0.8 + r2);
+          else if (r < 0.036) add(sceneryGeometry({ k: 'fern' }), px, h, pz, rot);
+          break;
+        case K.RESORT:
+          this._resortGrounds(Tw[k], x, z, h, r, r2, add);
           break;
         case K.ROCK:
           if (r < 0.07) add(M.propGeometry({ k: 'rock' }), px, h, pz, rot, 1 + r2);
           else if (r < 0.1) add(M.propGeometry({ k: 'pine', c: 0x3f6a4a }), px, h, pz, rot, 0.7);
           break;
-        case K.FIELD:
+        case K.FIELD: {
+          const yard = farmYard(x, z);
+          if (yard) {
+            if (yard.lx === 4 && yard.lz === 4) this._farmstead(x, z, h, r, add);
+            break;
+          }
+          const crop = cropAt(x, z);
+          if (crop === 'cane') { if (r < 0.7) add(sceneryGeometry({ k: 'sugarcane' }), x + 0.5, h, z + 0.5, rot); break; }
+          if (crop === 'pineapple') { if (!(x & 1)) { add(sceneryGeometry({ k: 'pineapple' }), x + 0.5, h, z + 0.3); add(sceneryGeometry({ k: 'pineapple' }), x + 0.5, h, z + 0.8); } break; }
+          if (crop === 'veg') { if (x & 1) { add(sceneryGeometry({ k: 'cabbage' }), x + 0.5, h, z + 0.25); add(sceneryGeometry({ k: 'cabbage' }), x + 0.5, h, z + 0.75); } break; }
+          if (crop === 'orchard') { if (x % 3 === 0 && z % 3 === 0) add(M.propGeometry({ k: 'fruit_tree', c: [0xe85050, 0xf2a03c, 0xf2d04e][Math.floor(r * 3)] }), x + 0.5, h, z + 0.5, rot); break; }
+          if (crop === 'lavender') { if (x & 1) add(sceneryGeometry({ k: 'lavender' }), x + 0.5, h, z + 0.5, Math.PI / 2); break; }
           if (r < 0.012) add(M.propGeometry({ k: 'haybale' }), px, h, pz, rot);
           else if (r < 0.014) add(M.propGeometry({ k: 'scarecrow' }), px, h, pz, rot);
           else if (r < 0.0155) {
@@ -190,7 +273,11 @@ export class ChunkManager {
             chunk.anim.push((t) => { sails.rotation.x = t * 0.8 + r * 10; });
           }
           break;
-        case K.SHALLOW: {
+        }
+        case K.SHALLOW: case K.WATER: {
+          const res = resortAt(a, x + 0.5, z + 0.5);
+          if (res && r < 0.05) this._swimmer(x + 0.5, z + 0.5, r, r2, chunk);
+          if (kind === K.WATER) break;
           if (r < 0.12) {
             let land = false;
             for (const [dx, dz] of DIRS) { const nk = Kd[(j + dz) * S + i + dx]; if (nk >= K.SAND && nk !== K.TOWN && nk !== K.ROAD) land = true; }
@@ -199,7 +286,7 @@ export class ChunkManager {
           break;
         }
         case K.ROAD:
-          if (r < 0.04) add(M.propGeometry({ k: 'lamp' }), px, h, pz);
+          if (Tw[k] && r < 0.04) add(M.propGeometry({ k: 'lamp' }), px, h, pz); // street lamps in towns only
           break;
         case K.TOWN: {
           const t = Tw[k];
@@ -280,6 +367,122 @@ export class ChunkManager {
     }
   }
 
+  // A farmhouse, barn, silo and tractor in a field patch's yard.
+  _farmstead(x, z, h, r, add) {
+    const wall = WALLS[Math.floor(r * 97) % WALLS.length], roof = ROOFS[Math.floor(r * 53) % ROOFS.length];
+    add(M.propGeometry({ k: 'house', wall, roof, tall: r < 0.5, chim: true }), x + 0.5, h, z + 0.5, 0);
+    add(sceneryGeometry({ k: 'barn' }), x + 2.5, h, z + 0.6, Math.PI);
+    add(sceneryGeometry({ k: 'silo' }), x + 2.6, h, z + 2.4);
+    add(sceneryGeometry({ k: 'tractor' }), x + 0.4, h, z + 2.3, r * 6.28);
+    add(M.propGeometry({ k: 'haybale' }), x - 0.5, h, z + 1.5, 0.4);
+  }
+
+  // Hotel wings at the back, a pool with loungers, a tiki bar, palms and flowerbeds.
+  _resortGrounds(res, x, z, h, r, r2, add) {
+    const { u, v } = resortUV(res, x + 0.5, z + 0.5);
+    const ru = Math.round(u), rv = Math.round(v);
+    const face = Math.atan2(-res.ux, -res.uz); // model +x along the beach
+    if (u < -5.5 && Math.abs(rv) <= 7 && (rv + 99) % 4 !== 0) {
+      const wall = [0xf7f3ea, 0xf2e6c9, 0xf2d0c0][res.seed % 3], roof = [0x2fb0b0, 0xe8805a, 0x4f9fd9][(res.seed >> 3) % 3];
+      add(M.apartmentGeometry(wall, roof, 3 + ((res.seed >> 5) & 1)), x + 0.5, h, z + 0.5, face);
+      return;
+    }
+    // The pool (5 × 3 tiles) only where its whole footprint is resort ground.
+    if (res.pool === undefined) {
+      const ok = [[-4.5, -2.5], [-4.5, 2.5], [-1.5, -2.5], [-1.5, 2.5], [-3, 0]].every(([pu, pv]) => {
+        const wx = res.x + res.ux * pu - res.uz * pv, wz = res.z + res.uz * pu + res.ux * pv;
+        return tileInfo(this.a, Math.floor(wx), Math.floor(wz))[1] === K.RESORT;
+      });
+      res.pool = ok;
+    }
+    if (res.pool && ru === -3 && rv === 0) { add(sceneryGeometry({ k: 'pool' }), x + 0.5, h + 0.01, z + 0.5, face); return; }
+    if (res.pool && Math.abs(u + 3) < 1.8 && Math.abs(v) < 2.8) return; // under the pool
+    if (ru === -1 && Math.abs(rv) <= 2) {
+      for (const o of [-0.25, 0.25]) add(sceneryGeometry({ k: 'lounger' }), x + 0.5 - res.uz * o, h, z + 0.5 + res.ux * o, Math.atan2(res.uz, -res.ux));
+      return;
+    }
+    if (ru === -3 && rv === 5) { add(sceneryGeometry({ k: 'tikibar' }), x + 0.5, h, z + 0.5, face); return; }
+    if (r < 0.2) add(sceneryGeometry({ k: 'palm', lean: r2 < 0.4 ? 1 : 0 }), x + 0.3 + r2 * 0.4, h, z + 0.4, r2 * 6.28);
+    else if (r < 0.3) add(M.propGeometry({ k: 'flowerbed', c: [0xe85050, 0xf2c14e, 0xe87fb0, 0xf28c3c][Math.floor(r2 * 4)] }), x + 0.5, h, z + 0.5);
+  }
+
+  // The resort's beach: umbrellas with loungers in rows, towels with sunbathers, surfboards,
+  // sandcastles, and a volleyball game.
+  _beach(res, x, z, h, r, r2, add, chunk) {
+    const { u, v } = resortUV(res, x + 0.5, z + 0.5);
+    const ru = Math.round(u), rv = Math.round(v);
+    const along = Math.atan2(-res.ux, -res.uz), toSea = Math.atan2(-res.uz, res.ux);
+    if (res.court === undefined) {
+      // one court per resort, on the first sand tile along the beach from its centre
+      res.court = null;
+      for (const cu of [1, 0, 2]) {
+        const wx = res.x + res.ux * cu + res.uz * 6, wz = res.z + res.uz * cu - res.ux * 6;
+        const tk = tileInfo(this.a, Math.floor(wx), Math.floor(wz))[1];
+        if (tk === K.SAND || tk === K.BLACKSAND) { res.court = [Math.floor(wx), Math.floor(wz)]; break; }
+      }
+    }
+    if (res.court && res.court[0] === x && res.court[1] === z) { this._volleyball(x + 0.5, z + 0.5, h, res, chunk, add, along); return; }
+    if (rv > -9 && rv < -3 && ru >= -1 && ru <= 3) return; // the court
+    const pick = (arr, k) => arr[Math.floor(hash2(x * 3 + k, z * 7 - k) * arr.length)];
+    if ((rv + 99) % 3 === 0 && (ru + 99) % 3 === 1) {
+      add(sceneryGeometry({ k: 'umbrella', c: pick(UMBRELLAS, 1) }), x + 0.5, h, z + 0.5);
+      add(sceneryGeometry({ k: 'lounger' }), x + 0.5 - res.uz * 0.3, h, z + 0.5 + res.ux * 0.3, toSea + Math.PI);
+      if (r < 0.5) add(sceneryGeometry({ k: 'sunbather', shirt: pick(SWIMWEAR, 2), skin: pick(SKINS, 3), hair: pick(HAIRS, 4) }), x + 0.5 - res.uz * 0.3, h + 1.5 * M.S, z + 0.5 + res.ux * 0.3, toSea + Math.PI);
+      return;
+    }
+    if (r < 0.12) {
+      const c = pick(TOWELS, 5);
+      add(sceneryGeometry({ k: 'towel', c }), x + 0.5, h, z + 0.5, toSea + Math.PI);
+      if (r < 0.09) add(sceneryGeometry({ k: 'sunbather', shirt: pick(SWIMWEAR, 6), skin: pick(SKINS, 7), hair: pick(HAIRS, 8) }), x + 0.5, h + M.S, z + 0.5, toSea + Math.PI);
+    } else if (r < 0.15) add(sceneryGeometry({ k: 'surfboard', c: pick(UMBRELLAS, 9) }), x + 0.3 + r2 * 0.4, h, z + 0.5, along);
+    else if (r < 0.17) {
+      add(sceneryGeometry({ k: 'sandcastle' }), x + 0.5, h, z + 0.5, r2 * 6);
+      const kid = { shirt: pick(SWIMWEAR, 10), skin: pick(SKINS, 11), hair: pick(HAIRS, 12), pants: pick(SWIMWEAR, 13) };
+      const m = new THREE.Mesh(M.personGeometry(kid, true), this.mats.land);
+      m.position.set(x + 0.5 - 0.35, h, z + 0.5); m.scale.setScalar(0.75); m.castShadow = true;
+      chunk.group.add(m);
+    }
+  }
+
+  _volleyball(cx, cz, h, res, chunk, add, along) {
+    add(sceneryGeometry({ k: 'volleynet' }), cx, h, cz, along + Math.PI / 2);
+    // Players on either side of the net (along the beach), hitting a ball back and forth.
+    const ax = -res.uz, az = res.ux; // unit vector along the beach
+    const spots = [[-1.3, -0.5], [-1.3, 0.5], [1.3, -0.5], [1.3, 0.5]];
+    const players = spots.map(([s, o], i) => {
+      const d = { shirt: SWIMWEAR[(res.seed + i * 3) % SWIMWEAR.length], skin: SKINS[(res.seed + i) % SKINS.length], hair: HAIRS[(res.seed >> 2 + i) % HAIRS.length], pants: SWIMWEAR[(res.seed + i * 5 + 1) % SWIMWEAR.length] };
+      const m = new THREE.Mesh(M.personGeometry(d, false), this.mats.land);
+      m.castShadow = true;
+      m.rotation.y = Math.atan2(s > 0 ? az : -az, s > 0 ? -ax : ax);
+      chunk.group.add(m);
+      return { m, x: cx + ax * s + res.ux * o, z: cz + az * s + res.uz * o };
+    });
+    const ball = new THREE.Mesh(sceneryGeometry({ k: 'ball', c: 0xf2c14e }), this.mats.land);
+    chunk.group.add(ball);
+    const order = [0, 2, 1, 3];
+    chunk.anim.push((t) => {
+      const T = 1.6, n = Math.floor(t / T), f = (t / T) - n;
+      const a = players[order[n % 4]], b = players[order[(n + 1) % 4]];
+      ball.position.set(a.x + (b.x - a.x) * f, h + 0.9 + Math.sin(Math.PI * f) * 1.6, a.z + (b.z - a.z) * f);
+      players.forEach((p, i) => {
+        const hitting = p === a && f < 0.15 || p === b && f > 0.85;
+        const sway = Math.sin(t * 1.3 + i * 2) * 0.25;
+        p.m.position.set(p.x + res.ux * sway, h + (hitting ? 0.18 : Math.abs(Math.sin(t * 6 + i)) * 0.03), p.z + res.uz * sway);
+      });
+    });
+  }
+
+  _swimmer(x, z, r, r2, chunk) {
+    const pick = (arr, k) => arr[Math.floor(hash2(x * 5 + k, z * 3 - k) * arr.length)];
+    const m = new THREE.Mesh(sceneryGeometry({ k: 'swimmer', skin: pick(SKINS, 1), hair: pick(HAIRS, 2), c: r < 0.02 ? pick(UMBRELLAS, 3) : 0 }), this.mats.land);
+    chunk.group.add(m);
+    const ph = r2 * 6.28;
+    chunk.anim.push((t) => {
+      m.position.set(x + Math.sin(t * 0.25 + ph) * 0.7, WATER_Y - 0.12 + Math.sin(t * 2 + ph) * 0.03, z + Math.cos(t * 0.2 + ph) * 0.5);
+      m.rotation.y = -t * 0.25 - ph;
+    });
+  }
+
   _yardTile(t) {
     // land tile nearest the dock, a little to the side of the pier
     let best = null, bd = Infinity;
@@ -336,6 +539,10 @@ export class ChunkManager {
           people++;
         } else if (r > 0.997) spawn(r > 0.9985 ? 'cat' : 'dog', x, z, 'town');
         if (Tw[k].tier === 'city' && r > 0.9 && r < 0.903 && gulls < 3) { spawn('gull', x, z, 'air', { radius: 8 }); gulls++; }
+      } else if ((kind === K.SAND || kind === K.RESORT) && Tw[k] && r < 0.06 && people < 10) {
+        const look = { shirt: SWIMWEAR[Math.floor(r * 2e3) % SWIMWEAR.length], skin: SKINS[Math.floor(r * 3e3) % 5], hair: HAIRS[Math.floor(r * 5e3) % 6], pants: SWIMWEAR[Math.floor(r * 7e3) % SWIMWEAR.length] };
+        spawn(r < 0.015 ? 'kid' : 'person', x, z, kind === K.SAND ? 'beach' : 'resort', { ...look, radius: 4 });
+        people++;
       } else if (kind === K.FIELD && r < 0.012 && grazers < 2) {
         const kindA = ['sheep', 'sheep', 'cow', 'goat'][Math.floor(r * 400) % 4];
         for (let n = 0; n < 4; n++) spawn(kindA, x + (hash2(n, x) - 0.5) * 2, z + (hash2(z, n) - 0.5) * 2, 'meadow', { radius: 3 });
@@ -366,9 +573,11 @@ export class ChunkManager {
     const k = tileInfo(this.a, Math.floor(x), Math.floor(z))[1];
     switch (zone) {
       case 'town': return k === K.TOWN || k === K.ROAD;
-      case 'meadow': return k === K.FIELD || k === K.GRASS;
-      case 'forest': return k === K.FOREST || k === K.GRASS;
-      case 'land': return k === K.GRASS || k === K.FOREST || k === K.FIELD || k === K.SAND;
+      case 'meadow': return k === K.FIELD || k === K.GRASS || k === K.DRY;
+      case 'beach': return k === K.SAND || k === K.BLACKSAND;
+      case 'resort': return k === K.RESORT || k === K.SAND;
+      case 'forest': return k === K.FOREST || k === K.GRASS || k === K.JUNGLE;
+      case 'land': return k === K.GRASS || k === K.FOREST || k === K.FIELD || k === K.SAND || k === K.JUNGLE || k === K.DRY;
       case 'water': return k <= K.SHALLOW;
       case 'air': return true;
     }

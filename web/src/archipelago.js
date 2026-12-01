@@ -2,16 +2,26 @@
 // World units: 1 unit = 25 m, so the world is 4000 x 4000 units. Structure lives on a coarse grid
 // of 8-unit (200 m) cells; voxel tiles are derived on demand from it plus detail noise.
 import { RNG, Noise, hash2 } from './rng.js';
+import { buildRoads, lineEdge } from './roads.js';
+import { initLandscape, buildLandscape, decorateHeight } from './landscape.js';
 
 export const WORLD = 4000;
 export const CELL = 8;
 export const N = WORLD / CELL; // 500 cells per side
 export const WATER_Y = -0.15;
 export const KM_PER_UNIT = 0.025;
+// World generator version. 1 = original (rivers each ran to the sea on their own and could be cut off
+// at diagonal corners); 2 = every island's rivers join one network that river boats can sail end to end.
+// Saves remember the version, so old games regenerate the map they were played on.
+export const GEN = 2;
 
 // Navigation classes: what each boat class may sail through.
 export const NAV = { LAND: 0, RIVER: 1, SHALLOW: 2, DEEP: 3 };
-export const CLASS_MIN = { river: 1, coastal: 2, ocean: 3 };
+export const CLASS_MIN = { river: 1, coastal: 2, ocean: 3 }; // what each class may sail through
+// Port types: a town's dock is a river landing, a shallow harbour or a deep-water port. Coastal towns
+// are always shallow or deep. Which boat classes may call at each:
+export const COAST_REACH = 12; // a town with sea this far beyond its radius (300 m) is coastal
+export const PORT_CLASSES = { river: ['river'], shallow: ['river', 'coastal'], deep: ['coastal', 'ocean'] };
 
 export const TIER = {
   small: { label: 'Village', radius: 7, spacing: 14, pop: [300, 1400] },
@@ -74,15 +84,20 @@ export { Heap };
 const D8 = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
 
 export class Archipelago {
-  generate(seed) {
+  generate(seed, gen = GEN) {
     this.seed = seed;
+    this.gen = gen;
     const rng = (this.rng = new RNG(seed));
     const t0 = performance.now();
+    this.volcanoes = [];
     this._heights(rng);
+    initLandscape(this);
     this._islands();
     this._navSea();
     this._rivers(rng);
     this._towns(rng);
+    buildRoads(this); // after the towns and without the RNG, so old saves keep their towns
+    buildLandscape(this); // cliffs, beaches and resorts: also after the towns, also without the RNG
     this.genMs = performance.now() - t0;
   }
 
@@ -115,6 +130,7 @@ export class Archipelago {
     add(4, 520, 900, 1.0, 1.35);
     add(14, 180, 380, 0.85, 1.2);
     add(65, 45, 150, 0.7, 1.05);
+    if (this.gen >= 2) this._volcanoChain(rng, bumps);
     for (const b of bumps) {
       const i0 = clamp(Math.floor((b.x - b.r - 200) / CELL), 0, N), i1 = clamp(Math.ceil((b.x + b.r + 200) / CELL), 0, N);
       const j0 = clamp(Math.floor((b.z - b.r - 200) / CELL), 0, N), j1 = clamp(Math.ceil((b.z + b.r + 200) / CELL), 0, N);
@@ -134,7 +150,44 @@ export class Archipelago {
       v *= smooth(0, 260, Math.min(x, z, WORLD - x, WORLD - z));
       const s = v - 0.3;
       h[k] = s >= 0 ? 6.5 * (1 - Math.exp(-s * 1.25)) + Math.max(0, hills.get2(x, z)) * s * 5 : Math.max(-4.5, s * 15);
+      if (h[k] > 0) h[k] += this._volcanoLift(wx[k], wz[k]);
     }
+  }
+
+  // gen 2: a hotspot chain of volcanic islands, Hawaii-style. The youngest is the biggest and
+  // tallest, with a summit crater; each older island along the chain is smaller, lower and more
+  // deeply cut by radial valleys (its sea cliffs are taller too: see landscape.js).
+  _volcanoChain(rng, bumps) {
+    const n = rng.int(4, 6);
+    const ang = rng.range(0, Math.PI * 2), ux = Math.cos(ang), uz = Math.sin(ang);
+    let x = WORLD / 2 - ux * WORLD * 0.3 + rng.range(-250, 250), z = WORLD / 2 - uz * WORLD * 0.3 + rng.range(-250, 250);
+    for (let i = 0; i < n; i++) {
+      const age = i / (n - 1);
+      const r = (560 - 360 * age) * rng.range(0.9, 1.1);
+      const v = { x: clamp(x, 450, WORLD - 450), z: clamp(z, 450, WORLD - 450), r, age, peak: 8.5 - 5 * age, ridges: rng.int(9, 15), twist: rng.range(0, 6.28) };
+      this.volcanoes.push(v);
+      bumps.push({ x: v.x, z: v.z, r: r * 1.15, p: 1.25 - 0.2 * age });
+      const next = 560 - 360 * (i + 1) / (n - 1);
+      const step = r * 0.9 + next * 0.9 + rng.range(80, 220), side = rng.range(-0.35, 0.35);
+      x += (ux - uz * side) * step; z += (uz + ux * side) * step;
+    }
+  }
+
+  _volcanoLift(x, z) {
+    let lift = 0;
+    for (const v of this.volcanoes) {
+      const dx = x - v.x, dz = z - v.z, d = Math.hypot(dx, dz) / (v.r * 0.9);
+      if (d >= 1) continue;
+      let cone = v.peak * Math.pow(1 - d, 1.6);
+      // radial valleys, deeper on older islands
+      const g = (1 - Math.cos(Math.atan2(dz, dx) * v.ridges + v.twist + d * 3)) / 2;
+      cone *= 1 - (0.15 + 0.6 * v.age) * g * g * smooth(0.1, 0.5, d);
+      // summit crater on young volcanoes
+      const crater = 0.09 * (1 - v.age);
+      if (d < crater) cone -= (1 - d / crater) * 2.2;
+      lift = Math.max(lift, cone);
+    }
+    return lift;
   }
 
   corner(i, j) { return this.h[clamp(j, 0, N) * (N + 1) + clamp(i, 0, N)]; }
@@ -182,6 +235,7 @@ export class Archipelago {
     }
     this.snapX = new Float32Array(N * N).fill(NaN);
     this.snapZ = new Float32Array(N * N).fill(NaN);
+    this.riverWet = new Uint8Array(N * N); // cells a river flows through, land or water
   }
 
   // ---------------------------------------------------------------- rivers
@@ -224,7 +278,9 @@ export class Archipelago {
       const h = this.cellH(k % N, (k / N) | 0);
       return 1 + Math.max(0, h) * 1.4 + (nav[k] === NAV.RIVER ? -0.5 : 0);
     };
-    const isSea = (k) => nav[k] >= NAV.SHALLOW;
+    // gen 2: rivers must reach water that's open to the ocean, not a lake enclosed by the island.
+    const ocean = this.gen >= 2 ? this._oceanMask() : null;
+    const isSea = ocean ? (k) => ocean[k] === 1 : (k) => nav[k] >= NAV.SHALLOW;
     const coastCells = (isl) => isl.cells.filter((c) => {
       const ci = c % N, cj = (c / N) | 0;
       return D8.some(([dx, dz]) => this.island[(cj + dz) * N + ci + dx] !== isl.id);
@@ -233,35 +289,130 @@ export class Archipelago {
       if (isl.area < 260) continue;
       const coast = coastCells(isl);
       if (coast.length < 10) continue;
-      // Inland rivers: from high ground down to the nearest sea.
-      const nRiv = Math.min(6, 1 + Math.floor(isl.area / 900));
-      const inland = this._coastDistance(isl);
-      const byD = [...isl.cells].sort((a, b) => inland.get(b) - inland.get(a));
-      for (let r = 0; r < nRiv; r++) {
-        const src = byD[Math.floor(rng.range(0, 0.25) * byD.length)];
-        const path = this._carvePath(src, isSea, landCost);
-        if (path && path.length > 6) this._addRiver(path, rng.range(1.3, 1.9));
-      }
-      // Channels right across larger islands, so river boats can take shortcuts.
-      const nCh = isl.area > 5000 ? 2 : isl.area > 1100 ? 1 : 0;
-      for (let r = 0; r < nCh; r++) {
-        const a = coast[rng.int(0, coast.length - 1)];
-        let best = -1, bd = 0;
-        for (let s = 0; s < 50; s++) {
-          const b = coast[rng.int(0, coast.length - 1)];
-          const d = Math.hypot((a % N) - (b % N), ((a / N) | 0) - ((b / N) | 0));
-          if (d > bd) { bd = d; best = b; }
-        }
-        if (bd < 25) continue;
-        const bi = best % N, bj = (best / N) | 0;
-        const startSea = this._nearest(a, isSea, 4);
-        if (startSea < 0) continue;
-        const path = this._carvePath(startSea, (k) => k === best || (isSea(k) && Math.hypot((k % N) - bi, ((k / N) | 0) - bj) < 3 && k !== startSea && this._far(k, startSea)),
-          (k) => (nav[k] >= NAV.SHALLOW ? 30 : 1 + Math.max(0, this.cellH(k % N, (k / N) | 0)) * 2.2));
-        if (path && path.length > 10) this._addRiver(path, rng.range(1.8, 2.4), true);
+      if (this.gen >= 2) {
+        // Channels first, then inland rivers that flow into them (or into each other).
+        this._channels(rng, isl, coast, isSea);
+        this._inlandRivers(rng, isl, isSea, landCost, true);
+        this._joinNetworks(rng, isl, landCost);
+      } else {
+        this._inlandRivers(rng, isl, isSea, landCost, false);
+        this._channels(rng, isl, coast, isSea);
       }
     }
     this._riverIndex();
+  }
+
+  // Inland rivers: from high ground down to the sea. When `join`, the first river on an island
+  // reaches the sea (unless a channel already crosses the island) and every later one flows into
+  // the island's river network, so they all meet.
+  _inlandRivers(rng, isl, isSea, landCost, join) {
+    const nav = this.nav;
+    const nRiv = Math.min(6, 1 + Math.floor(isl.area / 900));
+    const inland = this._coastDistance(isl);
+    const byD = [...isl.cells].sort((a, b) => inland.get(b) - inland.get(a));
+    const onIsland = (k) => this.island[k] === isl.id;
+    let network = join && isl.cells.some((c) => nav[c] === NAV.RIVER);
+    for (let r = 0; r < nRiv; r++) {
+      const src = byD[Math.floor(rng.range(0, 0.25) * byD.length)];
+      let path = null;
+      if (!join) path = this._carvePath(src, isSea, landCost);
+      else if (network) {
+        if (nav[src] === NAV.RIVER) continue; // already on the network
+        path = this._carvePath(src, (k) => nav[k] === NAV.RIVER && onIsland(k), landCost);
+      }
+      if (join && !path) path = this._carvePath(src, isSea, landCost);
+      if (path && path.length > (join && network ? 2 : 6)) {
+        this._addRiver(path, rng.range(1.3, 1.9));
+        network = join;
+      }
+    }
+  }
+
+  // Cells reached from `seeds` along water that rivers flow through, without corner cutting past land.
+  _riverNet(seeds) {
+    const net = new Set(seeds), q = [...seeds], nav = this.nav, wet = this.riverWet;
+    for (let h = 0; h < q.length; h++) {
+      const c = q[h], ci = c % N, cj = (c / N) | 0;
+      for (const [dx, dz] of D8) {
+        const nk = (cj + dz) * N + ci + dx;
+        if (net.has(nk) || !wet[nk]) continue;
+        if (dx && dz && (nav[cj * N + ci + dx] < NAV.RIVER || nav[(cj + dz) * N + ci] < NAV.RIVER)) continue;
+        net.add(nk); q.push(nk);
+      }
+    }
+    return net;
+  }
+
+  // Joins any river network on the island that doesn't meet the others (e.g. a second channel
+  // cutting off a peninsula) to the largest one with a short connecting river.
+  _joinNetworks(rng, isl, landCost) {
+    for (let tries = 0; tries < 6; tries++) {
+      const nets = [], seen = new Set();
+      for (const c of isl.cells) {
+        if (this.nav[c] !== NAV.RIVER || seen.has(c)) continue;
+        const net = this._riverNet([c]);
+        for (const k of net) seen.add(k);
+        nets.push(net);
+      }
+      if (nets.length < 2) return;
+      nets.sort((a, b) => b.size - a.size);
+      const main = nets[0], lone = nets[nets.length - 1];
+      const cells = [...lone].filter((k) => this.nav[k] === NAV.RIVER && this.island[k] === isl.id);
+      const src = cells[cells.length >> 1];
+      const path = this._carvePath(src, (k) => main.has(k) && this.nav[k] === NAV.RIVER,
+        (k) => (lone.has(k) ? 0.2 : this.nav[k] >= NAV.SHALLOW ? Infinity : landCost(k)));
+      if (!path) return;
+      // Start where the connector leaves the lone network.
+      let s0 = 0;
+      for (let i = 0; i < path.length; i++) if (lone.has(path[i])) s0 = i;
+      this._addRiver(path.slice(s0), rng.range(1.3, 1.9));
+    }
+  }
+
+  // Channels right across larger islands, so river boats can take shortcuts.
+  _channels(rng, isl, coast, isSea) {
+    const nav = this.nav;
+    // gen 2: steer channels away from the shore, so they cross the island's interior (where the
+    // inland rivers can meet them) instead of running along the coast.
+    const inland = this.gen >= 2 ? this._coastDistance(isl) : null;
+    const shore = (k) => (inland ? 8 / (1 + (inland.get(k) ?? 0)) : 0);
+    const nCh = isl.area > 5000 ? 2 : isl.area > 1100 ? 1 : 0;
+    for (let r = 0; r < nCh; r++) {
+      const a = coast[rng.int(0, coast.length - 1)];
+      let best = -1, bd = 0;
+      for (let s = 0; s < 50; s++) {
+        const b = coast[rng.int(0, coast.length - 1)];
+        const d = Math.hypot((a % N) - (b % N), ((a / N) | 0) - ((b / N) | 0));
+        if (d > bd) { bd = d; best = b; }
+      }
+      if (bd < 25) continue;
+      const bi = best % N, bj = (best / N) | 0;
+      const startSea = this._nearest(a, isSea, 4);
+      if (startSea < 0) continue;
+      const path = this._carvePath(startSea, (k) => k === best || (isSea(k) && Math.hypot((k % N) - bi, ((k / N) | 0) - bj) < 3 && k !== startSea && this._far(k, startSea)),
+        (k) => (nav[k] >= NAV.SHALLOW ? 30 : 1 + Math.max(0, this.cellH(k % N, (k / N) | 0)) * 2.2 + shore(k)));
+      if (path && path.length > 10) this._addRiver(path, rng.range(1.8, 2.4), true);
+    }
+  }
+
+  // Sea cells connected to the edge of the map (boats can't cut corners past land).
+  _oceanMask() {
+    const nav = this.nav, m = new Uint8Array(N * N), q = [];
+    for (let i = 0; i < N; i++) for (const k of [i, (N - 1) * N + i, i * N, i * N + N - 1]) {
+      if (!m[k] && nav[k] >= NAV.SHALLOW) { m[k] = 1; q.push(k); }
+    }
+    for (let h = 0; h < q.length; h++) {
+      const c = q[h], ci = c % N, cj = (c / N) | 0;
+      for (const [dx, dz] of D8) {
+        const ni = ci + dx, nj = cj + dz;
+        if (ni < 0 || nj < 0 || ni >= N || nj >= N) continue;
+        const nk = nj * N + ni;
+        if (m[nk] || nav[nk] < NAV.SHALLOW) continue;
+        if (dx && dz && (nav[cj * N + ni] < NAV.SHALLOW || nav[nj * N + ci] < NAV.SHALLOW)) continue;
+        m[nk] = 1; q.push(nk);
+      }
+    }
+    return m;
   }
 
   // Steps from each island cell to the sea (BFS).
@@ -307,6 +458,11 @@ export class Archipelago {
   _addRiver(path, w, channel = false) {
     // Cell centres -> smoothed polyline.
     let pts = path.map((c) => [(c % N + 0.5) * CELL, (((c / N) | 0) + 0.5) * CELL]);
+    if (this.gen >= 2) {
+      // A tributary ends on the centre line of the river it joins, so the water meets with no land between.
+      const last = path[path.length - 1];
+      if (this.nav[last] === NAV.RIVER && !Number.isNaN(this.snapX[last])) pts[pts.length - 1] = [this.snapX[last], this.snapZ[last]];
+    }
     for (let it = 0; it < 3; it++) {
       const out = [pts[0]];
       for (let i = 0; i < pts.length - 1; i++) {
@@ -319,18 +475,38 @@ export class Archipelago {
     const river = { pts, w, channel };
     this.rivers.push(river);
     // Rasterise into the nav grid; each river cell remembers a point on the centre line.
+    const mark = (k, x, z) => {
+      this.riverWet[k] = 1;
+      if (this.nav[k] === NAV.LAND) this.nav[k] = NAV.RIVER;
+      if (this.nav[k] === NAV.RIVER && Number.isNaN(this.snapX[k])) {
+        // snap near the middle of the river's pass through the cell
+        this.snapX[k] = x; this.snapZ[k] = z;
+      }
+    };
+    let pk = -1, px = 0, pz = 0;
     for (let i = 0; i < pts.length - 1; i++) {
       const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
       const len = Math.hypot(bx - ax, bz - az);
       const steps = Math.max(1, Math.ceil(len / 0.8));
       for (let s = 0; s <= steps; s++) {
         const x = ax + (bx - ax) * s / steps, z = az + (bz - az) * s / steps;
-        const k = Math.floor(z / CELL) * N + Math.floor(x / CELL);
-        if (this.nav[k] === NAV.LAND) this.nav[k] = NAV.RIVER;
-        if (this.nav[k] === NAV.RIVER && Number.isNaN(this.snapX[k])) {
-          // snap near the middle of the river's pass through the cell
-          this.snapX[k] = x; this.snapZ[k] = z;
+        const ci = Math.floor(x / CELL), cj = Math.floor(z / CELL);
+        const k = cj * N + ci;
+        if (this.gen >= 2 && pk >= 0 && k !== pk) {
+          // Boats can't cut a corner past land, so a diagonal step also opens the side cell the
+          // river passes closest to. Its snap point sits where the river crosses the corner.
+          const pi = pk % N, pj = (pk / N) | 0;
+          if (pi !== ci && pj !== cj) {
+            const mx = (x + px) / 2, mz = (z + pz) / 2;
+            const dA = Math.hypot((ci + 0.5) * CELL - mx, (pj + 0.5) * CELL - mz);
+            const dB = Math.hypot((pi + 0.5) * CELL - mx, (cj + 0.5) * CELL - mz);
+            const side = dA <= dB ? pj * N + ci : cj * N + pi;
+            const si = side % N, sj = (side / N) | 0;
+            mark(side, clamp(mx, si * CELL + 0.5, (si + 1) * CELL - 0.5), clamp(mz, sj * CELL + 0.5, (sj + 1) * CELL - 0.5));
+          }
         }
+        mark(k, x, z);
+        pk = k; px = x; pz = z;
       }
     }
   }
@@ -374,8 +550,12 @@ export class Archipelago {
 
   // ---------------------------------------------------------------- fine tiles
 
-  // Continuous terrain height at a point (water where < 0).
-  rawHeight(x, z) {
+  // Terrain height at a point including cliffs and flattened beaches (landscape.js); water where
+  // < 0, exactly where baseHeight is < 0.
+  rawHeight(x, z) { return decorateHeight(this, x, z, this.baseHeight(x, z)); }
+
+  // Terrain height from the height field, detail noise and river beds (water where < 0).
+  baseHeight(x, z) {
     let h = this.coarseAt(x, z) + this.nDetail.get2(x, z) * 0.45;
     const re = this.riverEdge(x, z);
     if (re < 4) {
@@ -385,7 +565,10 @@ export class Archipelago {
     return h;
   }
 
-  isWaterAt(x, z) { return this.rawHeight(x, z) < 0; }
+  isWaterAt(x, z) { return this.baseHeight(x, z) < 0; }
+
+  // Distance beyond the nearest road's edge (negative = on the road), or Infinity.
+  roadEdge(x, z) { return lineEdge(this.roadIndex, x, z); }
 
   // ---------------------------------------------------------------- towns
 
@@ -442,19 +625,42 @@ export class Archipelago {
     place('city', 6, (c) => c.deep >= 0 && c.area > 500);
     place('large', 11, (c) => c.area > 250 && (c.dockNav >= NAV.SHALLOW || rng.randf() < 0.5));
     place('medium', 14, (c) => c.area > 120 && c.river);
-    place('medium', 12, (c) => c.area > 80);
-    place('small', 26, (c) => c.river);
-    place('small', 34, () => true);
+    if (this.gen >= 2) {
+      // gen 2's channels no longer hug the coast, so fewer towns end up on the sea by chance:
+      // set aside some places for harbour towns so coastal boats have somewhere to call.
+      place('medium', 6, (c) => c.area > 80 && c.dockNav >= NAV.SHALLOW);
+      place('medium', 6, (c) => c.area > 80);
+      place('small', 26, (c) => c.river);
+      place('small', 16, (c) => c.dockNav >= NAV.SHALLOW);
+      place('small', 18, () => true);
+    } else {
+      place('medium', 12, (c) => c.area > 80);
+      place('small', 26, (c) => c.river);
+      place('small', 34, () => true);
+    }
     towns.forEach((t, i) => { t.id = i; });
   }
 
   _makeTown(c, tier, name, rng) {
     const T = TIER[tier];
-    const dk = (tier === 'city' || tier === 'large') && c.deep >= 0 ? c.deep : c.dock;
+    let dk = (tier === 'city' || tier === 'large') && c.deep >= 0 ? c.deep : c.dock;
+    // A coastal town (sea within 300 m of its edge) gets a harbour on the sea, never a river landing.
+    let moved = false;
+    if (this.nav[dk] === NAV.RIVER) {
+      // only sea that boats can sail to from the river landing, so the town stays reachable
+      const sea = this._nearestSea(c.i, c.j, T.radius + COAST_REACH, this._waterLabel()[dk]);
+      if (sea >= 0) { dk = sea; moved = true; }
+    }
     const di = dk % N, dj = (dk / N) | 0;
     let dx = (di + 0.5) * CELL, dz = (dj + 0.5) * CELL;
     if (this.nav[dk] === NAV.RIVER && !Number.isNaN(this.snapX[dk])) { dx = this.snapX[dk]; dz = this.snapZ[dk]; }
     const x = (c.i + 0.5) * CELL, z = (c.j + 0.5) * CELL;
+    if (moved) {
+      // The sea cell's centre can be well offshore: bring the berth in to about 2 units from the shore
+      // (over open water all the way), so the jetty stays short.
+      const ux = x - dx, uz = z - dz, ul = Math.hypot(ux, uz) || 1;
+      for (let s = 0; s < 120 && this.isWaterAt(dx + ux / ul * 2.25, dz + uz / ul * 2.25); s++) { dx += ux / ul * 0.25; dz += uz / ul * 0.25; }
+    }
     // Pull the town centre onto solid ground a little away from the dock.
     const ax = x - dx, az = z - dz, al = Math.hypot(ax, az) || 1;
     let cx = x + ax / al * 2, cz = z + az / al * 2;
@@ -462,6 +668,7 @@ export class Archipelago {
     const pop = Math.round(rng.range(T.pop[0], T.pop[1]));
     const t = {
       name, tier, ci: c.i, cj: c.j, x: cx, z: cz, dockCell: dk, dockNav: this.nav[dk], dockX: dx, dockZ: dz,
+      port: this.nav[dk] === NAV.DEEP ? 'deep' : this.nav[dk] === NAV.SHALLOW ? 'shallow' : 'river',
       island: c.isl, pop, radius: T.radius, river: c.river,
       shipyard: tier === 'city' || tier === 'large',
       baseH: Math.max(0.5, Math.round(Math.max(0.5, this.coarseAt(cx, cz)) * 2) / 2),
@@ -474,6 +681,46 @@ export class Archipelago {
     t.factory = tier === 'large' || tier === 'city';
     this._pier(t);
     return t;
+  }
+
+  // Connected bodies of navigable water (river-boat rules: no cutting corners past land), labelled
+  // per cell (-1 = land). Computed once, after the rivers.
+  _waterLabel() {
+    if (this._wl) return this._wl;
+    const nav = this.nav, lab = (this._wl = new Int32Array(N * N).fill(-1));
+    let n = 0;
+    for (let s = 0; s < N * N; s++) {
+      if (lab[s] >= 0 || nav[s] < NAV.RIVER) continue;
+      lab[s] = n;
+      const q = [s];
+      for (let h = 0; h < q.length; h++) {
+        const c = q[h], ci = c % N, cj = (c / N) | 0;
+        for (const [dx, dz] of D8) {
+          const ni = ci + dx, nj = cj + dz;
+          if (ni < 0 || nj < 0 || ni >= N || nj >= N) continue;
+          const nk = nj * N + ni;
+          if (lab[nk] >= 0 || nav[nk] < NAV.RIVER) continue;
+          if (dx && dz && (nav[cj * N + ni] < NAV.RIVER || nav[nj * N + ci] < NAV.RIVER)) continue;
+          lab[nk] = n; q.push(nk);
+        }
+      }
+      n++;
+    }
+    return lab;
+  }
+
+  // Closest sea cell (shallow or deep) in water body `label`, whose centre is within `dist` units of
+  // cell (i, j)'s centre, or -1.
+  _nearestSea(i, j, dist, label) {
+    const r = Math.ceil(dist / CELL);
+    let best = -1, bd = Infinity;
+    for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) {
+      const ni = i + dx, nj = j + dz;
+      if (ni < 0 || nj < 0 || ni >= N || nj >= N) continue;
+      const k = nj * N + ni, d = Math.hypot(dx, dz) * CELL;
+      if (this.nav[k] >= NAV.SHALLOW && this._waterLabel()[k] === label && d <= dist && d < bd) { bd = d; best = k; }
+    }
+    return best;
   }
 
   _pier(t) {

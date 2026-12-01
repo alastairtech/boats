@@ -73,6 +73,19 @@ export class FarChunks {
         case K.ROCK:
           if (r < 0.15) q.box(ox, h, oz, ox + 0.9, h + 0.5 + r2 * 0.5, oz + 0.8, 0x8a867c);
           break;
+        case K.JUNGLE:
+          if (r < 0.85) tree(mix(0x3f9a3a, 0x2f7a3a, Math.floor(r2 * 3) / 2), 1 + r2 * 0.5);
+          break;
+        case K.DRY:
+          if (r < 0.05) tree(0x7a8f3e, 0.8);
+          break;
+        case K.SAND:
+          if (r < 0.06) tree(0x4f9a3a, 0.8); // palms
+          break;
+        case K.RESORT:
+          if (r < 0.35) { const w = 1.4, bx = x + 0.3, bz = z + 0.3; q.box(bx, h, bz, bx + w, h + 1 + r2 * 1.2, bz + w, 0xf7f3ea); }
+          else if (r < 0.6) tree(0x4f9a3a, 0.8);
+          break;
         case K.TOWN: {
           const t = Tw[k];
           if (!t || r > 0.92) break;
