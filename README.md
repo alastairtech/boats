@@ -14,7 +14,6 @@ The game autosaves to the browser's localStorage every in-game month. `?new=1234
 ## Deploying
 The game is a static site: `web/index.html`, `web/src/` and `web/vendor/`. Any web server can host it.
 
-- **GitHub Pages (automatic):** every push to `main` runs `.github/workflows/pages.yml`, which publishes the game to https://alastairtech.github.io/boats/.
 - **A local Debian or Ubuntu machine:** on that machine, clone the repo and run the installer. It installs nginx if needed, copies the game to `/var/www/boats` and sets up an nginx site:
   ```sh
   git clone https://github.com/alastairtech/boats.git && cd boats
