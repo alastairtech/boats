@@ -4,8 +4,8 @@
 import { N, CELL, NAV, Heap } from './archipelago.js';
 
 export const BRIDGE_MAX = 10; // 250 m: the longest water gap a bridge between islands may span
-export const ROAD_W = 0.55; // half-width of a road, in units
-const RIVER_MAX = 5; // longest stretch of water an ordinary road step may bridge (a river crossing)
+export const ROAD_W = 1.1; // half-width of a road, in units
+const RIVER_MAX = 7; // longest stretch of water an ordinary road step may bridge (a river crossing)
 const D8 = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
 
 export function buildRoads(a) {
@@ -105,7 +105,7 @@ export function buildRoads(a) {
       stats.links++;
       for (const st of path) if (st.site) usedSites.add(st.site);
       for (const st of path) if (st.cell >= 0) onRoad[st.cell] = 1;
-      pieces.push(...toPolylines(path, ta, tb, anchor));
+      pieces.push(...toPolylines(path, ta, tb, anchor, search));
     }
   }
   const roads = pieces.map(smooth);
@@ -198,7 +198,7 @@ class RoadSearch {
     const a = this.a, h0 = a.cellH(c % N, (c / N) | 0), h1 = a.cellH(nk % N, (nk / N) | 0);
     const wet = this.wet(c, nk);
     if (wet > RIVER_MAX) return Infinity; // open water: only a measured bridge site may cross it
-    let k = 1 + Math.abs(h1 - h0) * 3 + (h1 > 4.5 ? 2 : 0) + (wet > 0 ? 4 + wet * 2 : 0);
+    let k = 1 + Math.abs(h1 - h0) * 3 + (h1 > 4.5 ? 2 : 0) + (wet > 0 ? 4 + wet * 6 : 0);
     if (this.onRoad[nk]) k *= 0.35;
     return w * k;
   }
@@ -241,23 +241,31 @@ class RoadSearch {
   }
 }
 
-// Path of cells (some reached over a bridge) -> polylines. An island bridge is its own straight
-// two-point line between the shores, so smoothing can't bend it.
-function toPolylines(path, ta, tb, anchor) {
-  const centre = (k) => anchor(k) || [(k % N + 0.5) * CELL, (((k / N) | 0) + 0.5) * CELL];
+// Path of cells (some reached over a bridge) -> polylines. Every water crossing is its own
+// straight two-point line, so smoothing can't bend a bridge or lengthen it: an island bridge runs
+// between its measured shore points, and a river crossing straight from one cell to the next (the
+// line whose water the search measured).
+function toPolylines(path, ta, tb, anchor, search) {
+  const centre = (k) => [(k % N + 0.5) * CELL, (((k / N) | 0) + 0.5) * CELL];
+  const point = (k) => anchor(k) || centre(k);
   const lines = [];
   let cur = [[ta.x, ta.z]];
   for (let i = 1; i < path.length; i++) {
-    const { cell, site } = path[i];
+    const { cell, site } = path[i], prev = path[i - 1].cell;
     if (site) {
-      const fwd = site.from === path[i - 1].cell;
+      const fwd = site.from === prev;
       const [p, q] = fwd ? [[site.ax, site.az], [site.bx, site.bz]] : [[site.bx, site.bz], [site.ax, site.az]];
+      cur.push(p);
+      lines.push(cur, [p, q]);
+      cur = [q];
+    } else if (search.wet(prev, cell) > 0) {
+      const p = centre(prev), q = centre(cell);
       cur.push(p);
       lines.push(cur, [p, q]);
       cur = [q];
     }
     if (i === path.length - 1) cur.push([tb.x, tb.z]);
-    else cur.push(centre(cell));
+    else cur.push(point(cell));
   }
   lines.push(cur);
   return lines.filter((l) => l.length > 1);
@@ -284,7 +292,10 @@ function findBridges(a, roads) {
     let run = null;
     const close = (x, z) => {
       const len = Math.hypot(x - run.ax, z - run.az);
-      if (len > 0.3) out.push({ ax: run.ax, az: run.az, bx: x, bz: z, len });
+      // Roads that share a stretch cross the same water at the same place: keep one bridge.
+      const mx = (run.ax + x) / 2, mz = (run.az + z) / 2;
+      const dup = out.some((o) => Math.hypot((o.ax + o.bx) / 2 - mx, (o.az + o.bz) / 2 - mz) < 3);
+      if (len > 0.3 && !dup) out.push({ ax: run.ax, az: run.az, bx: x, bz: z, len });
       run = null;
     };
     for (let i = 0; i < pts.length - 1; i++) {

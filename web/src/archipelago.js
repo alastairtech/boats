@@ -10,10 +10,12 @@ export const CELL = 8;
 export const N = WORLD / CELL; // 500 cells per side
 export const WATER_Y = -0.15;
 export const KM_PER_UNIT = 0.025;
+export const RIVER_WIDTH = 2; // drawn rivers are this many times their generated half-width
 // World generator version. 1 = original (rivers each ran to the sea on their own and could be cut off
-// at diagonal corners); 2 = every island's rivers join one network that river boats can sail end to end.
+// at diagonal corners); 2 = every island's rivers join one network that river boats can sail end to end,
+// plus the volcanic island chain; 3 = as 2, with the number of rivers scaled to each island's size.
 // Saves remember the version, so old games regenerate the map they were played on.
-export const GEN = 2;
+export const GEN = 3;
 
 // Navigation classes: what each boat class may sail through.
 export const NAV = { LAND: 0, RIVER: 1, SHALLOW: 2, DEEP: 3 };
@@ -242,8 +244,12 @@ export class Archipelago {
 
   // Dijkstra over cells from `src` until `goal(cell)`; `cost(cell)` (Infinity = blocked).
   _carvePath(src, goal, cost, limit = 500000) {
-    const dist = new Map([[src, 0]]);
-    const prev = new Map();
+    // Typed arrays with a run stamp instead of Maps: the same search, just faster.
+    if (!this._cp) this._cp = { dist: new Float64Array(N * N), prev: new Int32Array(N * N), stamp: new Uint32Array(N * N), run: 0 };
+    const cp = this._cp, run = ++cp.run, { dist: D, prev: P, stamp } = cp;
+    const dist = { get: (k) => (stamp[k] === run ? D[k] : undefined), set: (k, v) => { if (stamp[k] !== run) { stamp[k] = run; P[k] = -1; } D[k] = v; } };
+    const prev = { set: (k, v) => { P[k] = v; } };
+    dist.set(src, 0);
     const heap = new Heap();
     heap.push(src, 0);
     let n = 0;
@@ -251,8 +257,7 @@ export class Archipelago {
       const c = heap.pop();
       if (goal(c)) {
         const path = [c];
-        let p = c;
-        while (prev.has(p)) { p = prev.get(p); path.push(p); }
+        for (let p = P[c]; p !== -1; p = P[p]) path.push(p);
         return path.reverse();
       }
       const dc = dist.get(c);
@@ -307,13 +312,22 @@ export class Archipelago {
   // the island's river network, so they all meet.
   _inlandRivers(rng, isl, isSea, landCost, join) {
     const nav = this.nav;
-    const nRiv = Math.min(6, 1 + Math.floor(isl.area / 900));
+    // gen 3: river count grows with the island (about one per 600 cells), so big islands get a full
+    // network of tributaries instead of at most six rivers.
+    const nRiv = this.gen >= 3 ? Math.min(100, Math.max(1, Math.round(isl.area / 600))) : Math.min(6, 1 + Math.floor(isl.area / 900));
     const inland = this._coastDistance(isl);
     const byD = [...isl.cells].sort((a, b) => inland.get(b) - inland.get(a));
     const onIsland = (k) => this.island[k] === isl.id;
     let network = join && isl.cells.some((c) => nav[c] === NAV.RIVER);
+    if (this.gen >= 3) this._riverDistInit(isl);
     for (let r = 0; r < nRiv; r++) {
-      const src = byD[Math.floor(rng.range(0, 0.25) * byD.length)];
+      let src;
+      if (this.gen >= 3) {
+        // The inland cell furthest from any river (or, before the first, from the coast), with a
+        // little randomness: each new stream drains a part of the island no river reaches yet.
+        src = this._driestCell(isl, inland, rng);
+        if (src < 0) break; // every part of the island already has a river nearby
+      } else src = byD[Math.floor(rng.range(0, 0.25) * byD.length)];
       let path = null;
       if (!join) path = this._carvePath(src, isSea, landCost);
       else if (network) {
@@ -324,8 +338,52 @@ export class Archipelago {
       if (path && path.length > (join && network ? 2 : 6)) {
         this._addRiver(path, rng.range(1.3, 1.9));
         network = join;
+        if (this.gen >= 3) this._riverDistAdd(isl, path);
       }
     }
+  }
+
+  // gen 3 river sources: steps from each island cell to the nearest river cell, kept up to date
+  // as rivers are added (a BFS from just the new river's cells).
+  _riverDistInit(isl) {
+    if (!this._rd) this._rd = new Int32Array(N * N);
+    const d = this._rd, seeds = [];
+    for (const c of isl.cells) { d[c] = 1 << 30; if (this.nav[c] === NAV.RIVER) seeds.push(c); }
+    this._rdAny = seeds.length > 0;
+    this._riverDistAdd(isl, seeds);
+  }
+
+  _riverDistAdd(isl, cells) {
+    const d = this._rd, q = [];
+    for (const c of cells) if (this.island[c] === isl.id && d[c] > 0) { d[c] = 0; q.push(c); }
+    if (q.length) this._rdAny = true;
+    for (let h = 0; h < q.length; h++) {
+      const c = q[h], ci = c % N, cj = (c / N) | 0, nd = d[c] + 1;
+      for (const [dx, dz] of D8) {
+        const k = (cj + dz) * N + ci + dx;
+        if (this.island[k] === isl.id && d[k] > nd) { d[k] = nd; q.push(k); }
+      }
+    }
+  }
+
+  // The inland cell (≥ 4 steps from the coast) furthest from a river, picked at random among the
+  // few furthest; before the first river, the cell furthest from the coast. -1 when every inland
+  // cell is within 8 steps of a river.
+  _driestCell(isl, inland, rng) {
+    if (!this._rdAny) {
+      let best = -1, bd = -1;
+      for (const c of isl.cells) { const v = inland.get(c) + rng.range(0, 3); if (v > bd) { bd = v; best = c; } }
+      return best;
+    }
+    const d = this._rd;
+    let max = -1;
+    for (const c of isl.cells) if (d[c] > max && inland.get(c) >= 4) max = d[c];
+    if (max < 8) return -1;
+    let pick = -1, seen = 0;
+    for (const c of isl.cells) {
+      if (d[c] >= max - 2 && inland.get(c) >= 4 && rng.randf() * ++seen < 1) pick = c;
+    }
+    return pick;
   }
 
   // Cells reached from `seeds` along water that rivers flow through, without corner cutting past land.
@@ -472,7 +530,7 @@ export class Archipelago {
       out.push(pts[pts.length - 1]);
       pts = out;
     }
-    const river = { pts, w, channel };
+    const river = { pts, w: w * RIVER_WIDTH, channel };
     this.rivers.push(river);
     // Rasterise into the nav grid; each river cell remembers a point on the centre line.
     const mark = (k, x, z) => {

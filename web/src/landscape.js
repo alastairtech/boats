@@ -19,7 +19,6 @@ export function initLandscape(a) {
   a.nCoast = new Noise(seed(1), 1 / 230, 2); // > 0: cliffs, < 0: beaches
   a.nCliffH = new Noise(seed(2), 1 / 60, 2);
   a.nMoist = new Noise(seed(3), 1 / 170, 3); // wet jungle vs dry grassland
-  a.nLava = new Noise(seed(4), 1 / 45, 2); // lava flow streaks near young volcanoes
   a.nFarm = new Noise(seed(5), 1 / 110, 2); // farm country away from towns
   a.snowline = a.gen >= 2 ? 12.8 : 6; // gen 2: only the tallest volcano's summit
   a.rockline = a.gen >= 2 ? 10 : 4.5;
@@ -89,15 +88,12 @@ export function beachWidth(a, x, z) { return a.nCoast ? coastStyle(a, x, z).beac
 
 export function moisture(a, x, z) { return a.nMoist ? a.nMoist.get2(x, z) : 0; }
 
-// Bare lava near young volcanoes: the summit and streaks of recent flows down the flanks.
+// Bare lava around the summit craters of young volcanoes. (Narrow flows down the flanks looked
+// like dry riverbeds that went nowhere, so there are none.)
 export function isLava(a, x, z, h) {
   const vo = volcanoAt(a, x, z);
   if (!vo || vo.v.age > 0.6 || vo.d > 0.95) return false;
-  if (vo.d < 0.05 + 0.06 * (1 - vo.v.age) && h > 2) return true;
-  // sampled around the volcano (angle) and down its slope (distance), so flows run downhill
-  const ang = Math.atan2(z - vo.v.z, x - vo.v.x);
-  const streak = Math.abs(a.nLava.get2(ang * 70 + vo.d * 25, vo.d * 30));
-  return streak < 0.045 * (1 - vo.v.age) * (1 - vo.d) && h > 0.6;
+  return vo.d < 0.05 + 0.06 * (1 - vo.v.age) && h > 2;
 }
 
 // Black-sand beaches on young volcanic islands.
